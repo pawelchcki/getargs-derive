@@ -14,6 +14,8 @@ pub use std::ffi::OsStr;
 pub struct HelpEntry {
     /// The label of the help line, e.g. `<INPUT>` or `-o, --output <OUTPUT>`.
     pub label: &'static str,
+    /// Unicode scalar width staged by the derive macro, or computed for manual entries.
+    pub label_width: Option<usize>,
     /// The label in the usage line for a positional argument, e.g. `[-- <REST>]`, empty for options.
     pub usage: &'static str,
     /// Whether the argument is positional.
@@ -32,16 +34,21 @@ pub struct HelpEntry {
     pub short: &'static str,
     /// Whether the short description can be wrapped.
     pub short_wraps: bool,
+    /// Whether the generated short description has no LF, or unknown for manual entries.
+    pub short_single_line: Option<bool>,
     /// The description in the long help.
     pub long: &'static str,
     /// Whether the long description can be wrapped.
     pub long_wraps: bool,
+    /// Whether the generated long description has no LF, or unknown for manual entries.
+    pub long_single_line: Option<bool>,
 }
 
 impl HelpEntry {
     /// An empty entry, used to fill arrays before they are written.
     pub const EMPTY: HelpEntry = HelpEntry {
         label: "",
+        label_width: None,
         usage: "",
         positional: false,
         hidden: true,
@@ -51,9 +58,18 @@ impl HelpEntry {
         ordered: false,
         short: "",
         short_wraps: true,
+        short_single_line: None,
         long: "",
         long_wraps: true,
+        long_single_line: None,
     };
+
+    const fn width(&self) -> usize {
+        match self.label_width {
+            Some(width) => width,
+            None => char_count(self.label),
+        }
+    }
 
     /// A generated flag of the parent, such as `-h, --help`.
     pub const fn reserved(label: &'static str, short: &'static str, long: &'static str) -> Self {
@@ -726,15 +742,24 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     const fn range(&mut self, text: &str, start: usize, end: usize) {
-        let bytes = text.as_bytes();
-        let mut index = start;
-        while index < end {
-            if self.position < self.output.len() {
-                self.output[self.position] = bytes[index];
-            }
-            self.position += 1;
-            index += 1;
+        let count = end.saturating_sub(start);
+        let available = self.output.len().saturating_sub(self.position);
+        let writable = if count < available { count } else { available };
+        // Counting/mark passes and a full buffer never index the input.
+        if writable > 0 {
+            let bytes = text.as_bytes();
+            let source = if start == 0 && writable == bytes.len() {
+                bytes
+            } else {
+                let (_, source) = bytes.split_at(start);
+                let (source, _) = source.split_at(writable);
+                source
+            };
+            let (_, output) = self.output.split_at_mut(self.position);
+            let (output, _) = output.split_at_mut(writable);
+            output.copy_from_slice(source);
         }
+        self.position += count;
     }
 
     const fn str(&mut self, text: &str) {
@@ -742,11 +767,19 @@ impl Writer<'_> {
     }
 
     const fn spaces(&mut self, count: usize) {
-        let mut index = 0;
-        while index < count {
-            self.str(" ");
-            index += 1;
+        const SPACES: &str = "                                                                ";
+        let mut remaining = count;
+        while remaining > 0 && self.position < self.output.len() {
+            let chunk = if remaining < SPACES.len() {
+                remaining
+            } else {
+                SPACES.len()
+            };
+            self.range(SPACES, 0, chunk);
+            remaining -= chunk;
         }
+        // Counting/mark passes and a full buffer only advance the position.
+        self.position += remaining;
     }
 
     const fn wrap_line(
@@ -800,6 +833,11 @@ impl Writer<'_> {
     }
 
     const fn paragraph(&mut self, text: &str, width: Option<usize>, indent: usize) {
+        // Without wrapping or indentation, every byte is reproduced unchanged.
+        if width.is_none() && indent == 0 {
+            self.str(text);
+            return;
+        }
         let bytes = text.as_bytes();
         let mut start = 0;
         loop {
@@ -828,6 +866,20 @@ impl Writer<'_> {
         }
     }
 
+    const fn paragraph_hint(
+        &mut self,
+        text: &str,
+        width: Option<usize>,
+        indent: usize,
+        single_line: Option<bool>,
+    ) {
+        if width.is_none() && matches!(single_line, Some(true)) {
+            self.str(text);
+        } else {
+            self.paragraph(text, width, indent);
+        }
+    }
+
     const fn mark(&mut self) {
         let position = self.position;
         self.mark_at(position);
@@ -844,7 +896,9 @@ impl Writer<'_> {
     const fn item(
         &mut self,
         label: &str,
+        label_width: Option<usize>,
         description: &str,
+        single_line: Option<bool>,
         wraps: bool,
         long: bool,
         term_width: usize,
@@ -869,32 +923,40 @@ impl Writer<'_> {
             self.str("\n");
             self.spaces(NEXT_LINE_INDENT);
             let available = term_width.saturating_sub(NEXT_LINE_INDENT);
-            self.paragraph(
+            self.paragraph_hint(
                 description,
                 if wrapped { Some(available) } else { None },
                 NEXT_LINE_INDENT,
+                single_line,
             );
         } else {
             self.str(label);
-            self.spaces(width - char_count(label) + 2);
+            let label_width = match label_width {
+                Some(width) => width,
+                None => char_count(label),
+            };
+            self.spaces(width - label_width + 2);
             let available = term_width.saturating_sub(taken);
-            self.paragraph(
+            self.paragraph_hint(
                 description,
                 if wrapped { Some(available) } else { None },
                 taken,
+                single_line,
             );
         }
     }
 
     const fn entry(&mut self, page: &Page, entry: &HelpEntry, width: usize) {
-        let (description, wraps) = if page.long {
-            (entry.long, entry.long_wraps)
+        let (description, wraps, single_line) = if page.long {
+            (entry.long, entry.long_wraps, entry.long_single_line)
         } else {
-            (entry.short, entry.short_wraps)
+            (entry.short, entry.short_wraps, entry.short_single_line)
         };
         self.item(
             entry.label,
+            entry.label_width,
             description,
+            single_line,
             wraps,
             page.long,
             page.term_width,
@@ -907,13 +969,15 @@ impl Writer<'_> {
         let options = str_eq(title, OPTIONS);
         let mut width = 0;
         let mut found = false;
+        let mut has_order = false;
         let mut index = 0;
         while index < count {
             if let Some(entry) = shown(page.entries, index)
                 && visible_in(entry, title)
             {
                 found = true;
-                let length = char_count(entry.label);
+                has_order = has_order || entry.ordered;
+                let length = entry.width();
                 if length > width {
                     width = length;
                 }
@@ -938,39 +1002,56 @@ impl Writer<'_> {
         self.str(title);
         self.str(":");
         let mut written = 0;
-        let mut previous: Option<(usize, usize)> = None;
-        loop {
-            let mut next: Option<(usize, usize)> = None;
+        if !has_order {
+            // Default keys are (index, index), so their sorted order is the chain order.
             index = 0;
             while index < count {
                 if let Some(entry) = shown(page.entries, index)
                     && visible_in(entry, title)
                 {
-                    let key = (order(entry, index), index);
-                    let after = match previous {
-                        Some(previous) => greater(key, previous),
-                        None => true,
-                    };
-                    let better = match next {
-                        Some(next) => greater(next, key),
-                        None => true,
-                    };
-                    if after && better {
-                        next = Some(key);
+                    if written > 0 && page.long {
+                        self.str("\n");
                     }
+                    self.entry(page, entry, width);
+                    written += 1;
                 }
                 index += 1;
             }
-            let Some(key) = next else {
-                break;
-            };
-            if written > 0 && page.long {
-                self.str("\n");
+        } else {
+            let mut previous: Option<(usize, usize)> = None;
+            loop {
+                let mut next: Option<(usize, usize)> = None;
+                index = 0;
+                while index < count {
+                    if let Some(entry) = shown(page.entries, index)
+                        && visible_in(entry, title)
+                    {
+                        let key = (order(entry, index), index);
+                        let after = match previous {
+                            Some(previous) => greater(key, previous),
+                            None => true,
+                        };
+                        let better = match next {
+                            Some(next) => greater(next, key),
+                            None => true,
+                        };
+                        if after && better {
+                            next = Some(key);
+                        }
+                    }
+                    index += 1;
+                }
+                let Some(key) = next else {
+                    break;
+                };
+                if written > 0 && page.long {
+                    self.str("\n");
+                }
+                let (entry, _) = chain_get(page.entries, key.1);
+                self.entry(page, entry, width);
+                written += 1;
+                previous = Some(key);
             }
-            let (entry, _) = chain_get(page.entries, key.1);
-            self.entry(page, entry, width);
-            written += 1;
-            previous = Some(key);
         }
         if options {
             index = 0;
@@ -1009,7 +1090,9 @@ impl Writer<'_> {
             if !commands[index].hidden {
                 self.item(
                     commands[index].name,
+                    None,
                     commands[index].description,
+                    None,
                     true,
                     false,
                     page.term_width,
@@ -1396,5 +1479,520 @@ pub const fn utf8(bytes: &[u8]) -> &str {
     match core::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => panic!("help text is not valid UTF-8"),
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod range_copy_tests {
+    use super::*;
+    fn original(
+        output: &mut [u8],
+        mut position: usize,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let bytes = text.as_bytes();
+        let mut index = start;
+        while index < end {
+            if position < output.len() {
+                output[position] = bytes[index];
+            }
+            position += 1;
+            index += 1;
+        }
+        position
+    }
+    #[test]
+    fn empty_full_truncated_reversed_and_unicode_ranges_match_original_loop() {
+        let text = "é/🚀";
+        for size in 0..=12 {
+            for position in 0..=15 {
+                for start in 0..=text.len() {
+                    for end in 0..=text.len() {
+                        let mut actual = [0xa5; 12];
+                        let mut expected = actual;
+                        let expected_position =
+                            original(&mut expected[..size], position, text, start, end);
+                        let mut marks = [0usize; 1];
+                        let mut writer = Writer {
+                            output: &mut actual[..size],
+                            position,
+                            marks: &mut marks,
+                            mark: 0,
+                        };
+                        writer.range(text, start, end);
+                        writer.mark();
+                        assert_eq!(writer.position, expected_position);
+                        assert_eq!(writer.mark, 1);
+                        assert_eq!(marks[0], expected_position);
+                        assert_eq!(
+                            actual, expected,
+                            "size={size}, position={position}, range={start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
+        // The old loop does not inspect input after the output is full.
+        for position in [0usize, 3] {
+            let mut marks = [0usize; 1];
+            let mut writer = Writer {
+                output: &mut [],
+                position,
+                marks: &mut marks,
+                mark: 0,
+            };
+            writer.range("", 100, 107);
+            assert_eq!(writer.position, position + 7);
+            writer.mark();
+            assert_eq!(marks[0], position + 7);
+        }
+    }
+
+    #[test]
+    fn space_counts_match_original_loop_for_empty_full_and_truncated_outputs() {
+        for size in [0usize, 1, 7, 63, 64, 65, 129, 258] {
+            for position in [0usize, 1, 7, 63, 64, 65, 129, 259] {
+                for count in 0..=257 {
+                    let mut actual = [0xa5; 258];
+                    let mut expected = actual;
+                    let mut expected_position = position;
+                    for _ in 0..count {
+                        expected_position =
+                            original(&mut expected[..size], expected_position, " ", 0, 1);
+                    }
+                    let mut marks = [0usize; 1];
+                    let mut writer = Writer {
+                        output: &mut actual[..size],
+                        position,
+                        marks: &mut marks,
+                        mark: 0,
+                    };
+                    writer.spaces(count);
+                    writer.mark();
+                    assert_eq!(writer.position, expected_position);
+                    assert_eq!(writer.mark, 1);
+                    assert_eq!(marks[0], expected_position);
+                    assert_eq!(
+                        actual, expected,
+                        "size={size}, position={position}, count={count}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn original_section(writer: &mut Writer, page: &Page, title: &str) {
+        let count = chain_len(page.entries);
+        let options = str_eq(title, OPTIONS);
+        let mut width = 0;
+        let mut found = false;
+        let mut index = 0;
+        while index < count {
+            if let Some(entry) = shown(page.entries, index)
+                && visible_in(entry, title)
+            {
+                found = true;
+                let length = char_count(entry.label);
+                if length > width {
+                    width = length;
+                }
+            }
+            index += 1;
+        }
+        if options {
+            index = 0;
+            while index < page.reserved.len() {
+                found = true;
+                let length = char_count(page.reserved[index].label);
+                if length > width {
+                    width = length;
+                }
+                index += 1;
+            }
+        }
+        if !found {
+            return;
+        }
+        writer.str("\n\n");
+        writer.str(title);
+        writer.str(":");
+        let mut written = 0;
+        let mut previous: Option<(usize, usize)> = None;
+        loop {
+            let mut next: Option<(usize, usize)> = None;
+            index = 0;
+            while index < count {
+                if let Some(entry) = shown(page.entries, index)
+                    && visible_in(entry, title)
+                {
+                    let key = (order(entry, index), index);
+                    let after = match previous {
+                        Some(previous) => greater(key, previous),
+                        None => true,
+                    };
+                    let better = match next {
+                        Some(next) => greater(next, key),
+                        None => true,
+                    };
+                    if after && better {
+                        next = Some(key);
+                    }
+                }
+                index += 1;
+            }
+            let Some(key) = next else {
+                break;
+            };
+            if written > 0 && page.long {
+                writer.str("\n");
+            }
+            let (entry, _) = chain_get(page.entries, key.1);
+            writer.entry(page, entry, width);
+            written += 1;
+            previous = Some(key);
+        }
+        if options {
+            index = 0;
+            while index < page.reserved.len() {
+                if written > 0 && page.long {
+                    writer.str("\n");
+                }
+                writer.entry(page, &page.reserved[index], width);
+                written += 1;
+                index += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn section_order_matches_original_sort_for_visibility_headings_and_order_collisions() {
+        for ordered in [false, true] {
+            let mut entries = [HelpEntry::EMPTY; 7];
+            for (entry, label) in entries.iter_mut().zip([
+                "--alpha", "--beta", "<INPUT>", "--café", "--hidden", "--delta", "--tail",
+            ]) {
+                entry.label = label;
+                entry.short = "Short 🚀 description.";
+                entry.long = "Long café description.";
+                entry.hidden = false;
+            }
+            entries[1].ordered = ordered;
+            entries[1].order = 0;
+            entries[2].positional = true;
+            entries[2].ordered = ordered;
+            entries[2].order = 2;
+            entries[3].heading = "Special";
+            entries[3].ordered = ordered;
+            entries[3].order = 0;
+            entries[4].hidden = true;
+            entries[4].ordered = true;
+            entries[4].order = 0;
+            entries[5].ordered = ordered;
+            entries[5].order = 0;
+            let mut inherited = [
+                HelpEntry::reserved("--parent", "Parent", "Parent long"),
+                HelpEntry::reserved("--excluded", "Excluded", "Excluded long"),
+            ];
+            inherited[0].global = true;
+            inherited[0].ordered = ordered;
+            inherited[0].order = 0;
+            inherited[1].ordered = true;
+            inherited[1].order = 0;
+            let parent = Chain {
+                entries: &inherited,
+                all: false,
+                parent: None,
+            };
+            let chain = Chain {
+                entries: &entries,
+                all: true,
+                parent: Some(&parent),
+            };
+            let reserved = [HelpEntry::reserved(
+                "--help",
+                "Print help",
+                "Print long help",
+            )];
+            for long in [false, true] {
+                let page = Page {
+                    entries: &chain,
+                    reserved: &reserved,
+                    commands: &[],
+                    subcommand_required: false,
+                    long,
+                    term_width: 0,
+                };
+                for title in [OPTIONS, ARGUMENTS, "Special", "Missing"] {
+                    for size in [0usize, 1, 7, 64, 128, 1024] {
+                        for position in [0usize, 3, 1025] {
+                            let mut actual = [0xa5; 1024];
+                            let mut expected = actual;
+                            let mut writer = Writer {
+                                output: &mut actual[..size],
+                                position,
+                                marks: &mut [],
+                                mark: 0,
+                            };
+                            writer.section(&page, title);
+                            let actual_position = writer.position;
+                            let mut reference = Writer {
+                                output: &mut expected[..size],
+                                position,
+                                marks: &mut [],
+                                mark: 0,
+                            };
+                            original_section(&mut reference, &page, title);
+                            assert_eq!(actual_position, reference.position);
+                            assert_eq!(
+                                actual, expected,
+                                "ordered={ordered}, long={long}, title={title}, size={size}, position={position}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn original_paragraph(writer: &mut Writer, text: &str, width: Option<usize>, indent: usize) {
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        loop {
+            let end = line_end(text, start);
+            if start > 0 {
+                writer.str("\n");
+                if end > start {
+                    writer.spaces(indent);
+                }
+            }
+            match width {
+                Some(width) => {
+                    let width = if width == 0 { 1 } else { width };
+                    if char_count_range(text, start, end) <= width {
+                        writer.range(text, start, end);
+                    } else {
+                        writer.wrap_line(text, start, end, width, indent);
+                    }
+                }
+                None => writer.range(text, start, end),
+            }
+            if end >= bytes.len() {
+                break;
+            }
+            start = end + 1;
+        }
+    }
+
+    #[test]
+    fn unwrapped_unindented_paragraph_matches_original_bytes_positions_and_marks() {
+        for text in [
+            "",
+            "plain",
+            "\n",
+            "\n\n",
+            "a\n",
+            "a\n\nb",
+            "\r\n",
+            "a\r\n\r\nb",
+            "\né/🚀\n",
+            "café\n🚀\r\nfin",
+        ] {
+            for width in [None, Some(0), Some(1), Some(8)] {
+                for indent in [0usize, 1, 7] {
+                    for size in [0usize, 1, 7, 31, 64, 128] {
+                        for position in [0usize, 3, 129] {
+                            let mut actual = [0xa5; 128];
+                            let mut expected = actual;
+                            let mut actual_marks = [0usize; 1];
+                            let mut expected_marks = [0usize; 1];
+                            let mut writer = Writer {
+                                output: &mut actual[..size],
+                                position,
+                                marks: &mut actual_marks,
+                                mark: 0,
+                            };
+                            writer.paragraph(text, width, indent);
+                            writer.mark();
+                            let actual_position = writer.position;
+                            let actual_mark = writer.mark;
+                            let mut reference = Writer {
+                                output: &mut expected[..size],
+                                position,
+                                marks: &mut expected_marks,
+                                mark: 0,
+                            };
+                            original_paragraph(&mut reference, text, width, indent);
+                            reference.mark();
+                            assert_eq!(actual_position, reference.position);
+                            assert_eq!(actual_mark, reference.mark);
+                            assert_eq!(actual_marks, expected_marks);
+                            assert_eq!(
+                                actual, expected,
+                                "text={text:?}, width={width:?}, indent={indent}, size={size}, position={position}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn original_item(
+        writer: &mut Writer,
+        label: &str,
+        description: &str,
+        wraps: bool,
+        long: bool,
+        term_width: usize,
+        width: usize,
+    ) {
+        writer.str("\n  ");
+        if description.is_empty() {
+            writer.str(label);
+            return;
+        }
+        let taken = width + 4;
+        let next_line = if !wraps || long || term_width == 0 {
+            long
+        } else {
+            term_width >= taken
+                && taken * 5 > term_width * 2
+                && text_width(description) > term_width - taken
+        };
+        let wrapped = wraps && term_width > 0;
+        if next_line {
+            writer.str(label);
+            writer.str("\n");
+            writer.spaces(NEXT_LINE_INDENT);
+            let available = term_width.saturating_sub(NEXT_LINE_INDENT);
+            original_paragraph(
+                writer,
+                description,
+                if wrapped { Some(available) } else { None },
+                NEXT_LINE_INDENT,
+            );
+        } else {
+            writer.str(label);
+            writer.spaces(width - char_count(label) + 2);
+            let available = term_width.saturating_sub(taken);
+            original_paragraph(
+                writer,
+                description,
+                if wrapped { Some(available) } else { None },
+                taken,
+            );
+        }
+    }
+
+    #[test]
+    fn staged_description_hints_match_original_short_long_wrapping_and_manual_layout() {
+        let chain = Chain {
+            entries: &[],
+            all: true,
+            parent: None,
+        };
+        for (short, long) in [
+            ("", ""),
+            ("plain", "long text"),
+            ("a\rb", "é🚀\r"),
+            ("a\nb", "a\r\nb"),
+            ("\n\n", "x\n"),
+            ("é🚀", "é\n🚀"),
+            ("\r\n", "\n"),
+        ] {
+            for staged in [false, true] {
+                for wraps in [false, true] {
+                    let entry = HelpEntry {
+                        label: "--café <🚀>",
+                        label_width: staged.then_some(char_count("--café <🚀>")),
+                        short,
+                        short_wraps: wraps,
+                        short_single_line: staged.then_some(!short.contains('\n')),
+                        long,
+                        long_wraps: wraps,
+                        long_single_line: staged.then_some(!long.contains('\n')),
+                        hidden: false,
+                        ..HelpEntry::EMPTY
+                    };
+                    for is_long in [false, true] {
+                        for term_width in [0usize, 1, 9, 40] {
+                            let page = Page {
+                                entries: &chain,
+                                reserved: &[],
+                                commands: &[],
+                                subcommand_required: false,
+                                long: is_long,
+                                term_width,
+                            };
+                            for size in [0usize, 1, 7, 31, 128, 512] {
+                                for position in [0usize, 3, 513] {
+                                    let mut actual = [0xa5; 512];
+                                    let mut expected = actual;
+                                    let mut actual_marks = [0usize; 1];
+                                    let mut expected_marks = [0usize; 1];
+                                    let mut writer = Writer {
+                                        output: &mut actual[..size],
+                                        position,
+                                        marks: &mut actual_marks,
+                                        mark: 0,
+                                    };
+                                    writer.entry(&page, &entry, 14);
+                                    writer.mark();
+                                    let actual_position = writer.position;
+                                    let actual_mark = writer.mark;
+                                    let mut reference = Writer {
+                                        output: &mut expected[..size],
+                                        position,
+                                        marks: &mut expected_marks,
+                                        mark: 0,
+                                    };
+                                    original_item(
+                                        &mut reference,
+                                        entry.label,
+                                        if is_long { long } else { short },
+                                        wraps,
+                                        is_long,
+                                        term_width,
+                                        14,
+                                    );
+                                    reference.mark();
+                                    assert_eq!(actual_position, reference.position);
+                                    assert_eq!(actual_mark, reference.mark);
+                                    assert_eq!(actual_marks, expected_marks);
+                                    assert_eq!(
+                                        actual, expected,
+                                        "staged={staged}, long={is_long}, wraps={wraps}, term_width={term_width}, size={size}, position={position}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_source_copy_does_not_read_past_input_after_output_fills() {
+        let text = "é/🚀";
+        for position in [0usize, 1, 9] {
+            let mut actual = [0xa5; 7];
+            let mut expected = actual;
+            let expected_position = original(&mut expected, position, text, 0, 31);
+            let mut marks = [0usize; 1];
+            let mut writer = Writer {
+                output: &mut actual,
+                position,
+                marks: &mut marks,
+                mark: 0,
+            };
+            writer.range(text, 0, 31);
+            writer.mark();
+            assert_eq!(writer.position, expected_position);
+            assert_eq!(marks[0], expected_position);
+            assert_eq!(actual, expected);
+        }
     }
 }

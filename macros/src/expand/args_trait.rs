@@ -9,6 +9,7 @@ use syn::{DeriveInput, GenericParam, Lifetime, LifetimeParam, parse_quote};
 
 fn help_entry(field: &FieldModel) -> TokenStream {
     let label = entry_label(field);
+    let label_width = label.chars().count();
     let positional = matches!(field.kind, FieldKind::Positional);
     let usage = if positional {
         usage_label(field)
@@ -20,11 +21,18 @@ fn help_entry(field: &FieldModel) -> TokenStream {
     let heading = field.help_heading.as_deref().unwrap_or_default();
     let ordered = field.display_order.is_some();
     let order = field.display_order.unwrap_or_default();
-    let (short, short_wraps) = entry_description(field, Mode::Short);
-    let (long, long_wraps) = entry_description(field, Mode::Long);
+    let (short, short_wraps, short_single_line) = entry_description(field, Mode::Short);
+    let (long, long_wraps, long_single_line) = entry_description(field, Mode::Long);
+    let short_single_line = short_single_line
+        .map(|hint| quote! { Some(#hint) })
+        .unwrap_or_else(|| quote! { None });
+    let long_single_line = long_single_line
+        .map(|hint| quote! { Some(#hint) })
+        .unwrap_or_else(|| quote! { None });
     quote! {
         getargs_derive::__private::HelpEntry {
             label: #label,
+            label_width: Some(#label_width),
             usage: #usage,
             positional: #positional,
             hidden: #hidden,
@@ -34,8 +42,10 @@ fn help_entry(field: &FieldModel) -> TokenStream {
             ordered: #ordered,
             short: #short,
             short_wraps: #short_wraps,
+            short_single_line: #short_single_line,
             long: #long,
             long_wraps: #long_wraps,
+            long_single_line: #long_single_line,
         }
     }
 }
