@@ -211,10 +211,14 @@ pub(crate) fn usage_label(field: &FieldModel) -> String {
     }
 }
 
-pub(crate) fn entry_description(field: &FieldModel, mode: Mode) -> (TokenStream, bool) {
+pub(crate) fn entry_description(
+    field: &FieldModel,
+    mode: Mode,
+) -> (TokenStream, bool, Option<bool>) {
     let text = description(field, mode);
     let wraps = text.as_static().is_some();
-    (text.into_tokens(quote! { "" }), wraps)
+    let single_line = text.as_static().map(|text| !text.contains('\n'));
+    (text.into_tokens(quote! { "" }), wraps, single_line)
 }
 
 fn positional_label(field: &FieldModel) -> String {
